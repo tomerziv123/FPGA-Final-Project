@@ -2,16 +2,34 @@
 // emulator_top.v  -  TOP LEVEL
 // Project 3783 - Ultrasonic sensor RADAR stimulus hardware emulator
 // Board : DE10-Lite (MAX 10, 10M50DAF484C7G)
-// Ver   : 0.5   Date: 20.11.2026
+// Ver   : 0.6   Date: 28.11.2026
 //
-// Implemented : leds_ctrl
-// Empty blocks: uart_if (UART1, UART2), ctrl_regs, main_fsm,
-//               sensor_channel x2 (scanner, tracker) =
-//               pwm2angle + compare + echo_emulator
-// NOTE: interface pins to the radar board (PWM / Trigger / Echo) and UART
-//       pins are not assigned yet - tied off until the interface is defined.
+// Implemented : leds_ctrl, UART1 + UART2 (UART_top soft IP, rtl/uart/),
+//               pwm2angle (rtl/pwm2angle.v, inside sensor_channel),
+//               UART1 activity LEDs (pulse_stretch)
+// Empty blocks: ctrl_regs, main_fsm, compare, echo_emulator
+//
+// Current test path (scanner channel only):
+//   scan_pwm -> pwm2angle -> scan_angle -> UART1 TX -> o_Tx_Serial -> host PC
+//   One byte (the angle, 0..180) is sent for every PWM pulse.
+//
+// Changes from 0.5:
+//   - uart_if stub removed; UART1 / UART2 are UART_top instances.
+//     Wire names follow the soft IP ports (app_rx_data, app_tx_dv, ...).
+//   - New ports: iRx_serial / o_Tx_Serial (UART1), scan_pwm (scanner PWM).
+//   - New parameter: LED_HOLD (activity LED hold, small value in simulation).
+//   - sensor_channel has a new output: angle_valid.
+//   - LEDR[2] = UART1 TX activity, LEDR[3] = UART1 RX activity.
+//
+// Pins:
+//   iRx_serial  PIN_V10  JP1 pin 1        o_Tx_Serial  PIN_W10  JP1 pin 2
+//   scan_pwm    TBD (assign before programming the board)
+//   Other radar board signals (track_pwm, Trigger, Echo) and UART2: tied off,
+//   pins TBD until the interface with group 1 is defined.
 // -----------------------------------------------------------------------------
-module emulator_top (
+module emulator_top #(
+	 parameter integer LED_HOLD = 5_000_000
+)(
     input  wire       MAX10_CLK1_50,   // 50 MHz board clock
     input  wire [1:0] KEY,             // push buttons, active low (pressed = 0)
     input  wire [9:0] SW,              // slide switches (up = 1), SW[9] = reset
@@ -21,7 +39,10 @@ module emulator_top (
     output wire [7:0] HEX2,
     output wire [7:0] HEX3,
     output wire [7:0] HEX4,
-    output wire [7:0] HEX5
+    output wire [7:0] HEX5,
+	 input  wire       iRx_serial,      // UART1 RX, from host PC
+    output wire       o_Tx_Serial,     // UART1 TX, to host PC
+    input  wire       scan_pwm         // scanner servo PWM, from radar board
 );
 
     // ---------------- design parameters -----------------
@@ -31,6 +52,9 @@ module emulator_top (
     localparam integer DIST_W      = 8;    // distance of target from 10 to 100 cm
     localparam integer TWIDTH_W    = 8;    // target width in deg
     localparam integer RATE_W      = 8;    // target motion rate, how fast it's moving
+	 localparam integer CLKS_PER_BIT = CLK_FREQ_HZ / BAUD;   // 434
+    localparam integer PWM_MIN_US   = 1000;
+    localparam integer PWM_MAX_US   = 2000;
     // UART data is always 1 byte (protocol)
 
     wire clk = MAX10_CLK1_50;
@@ -44,36 +68,35 @@ module emulator_top (
     wire rst_n = rst_sync[1];
 
     // ---------------- external signals (TBD pins) -------
-    wire uart1_rx   = 1'b1;   // TODO: host PC UART pin
-    wire uart2_rx   = 1'b1;   // TODO
-    wire scan_pwm   = 1'b0;   // TODO: from radar board
-    wire scan_trig  = 1'b0;   // TODO: from radar board
-    wire track_pwm  = 1'b0;   // TODO: from radar board
-    wire track_trig = 1'b0;   // TODO: from radar board
-    wire uart1_tx, uart2_tx, scan_echo, track_echo;
+    wire uart2_iRx_serial   = 1'b1;   // TODO
+    wire scan_trig  			 = 1'b0;   // TODO: from radar board
+    wire track_pwm  			 = 1'b0;   // TODO: from radar board
+    wire track_trig 			 = 1'b0;   // TODO: from radar board
+    wire uart2_o_Tx_Serial, scan_echo, track_echo;
 
     // ---------------- UART1 (host PC) -------------------
-    wire [7:0] rx_data;
-    wire       rx_valid, tx_busy1;
+    wire [7:0] uart1_app_rx_data;
+    wire       uart1_app_rx_valid;
+    wire       uart1_app_tx_dv;
+    wire [7:0] uart1_app_tx_byte;
+    wire       uart1_app_tx_busy, uart1_app_tx_done;
 
-    uart_if #(
-        .CLK_FREQ_HZ(CLK_FREQ_HZ), .BAUD(BAUD)
-    ) u_uart1 (
-        .clk(clk), .rst_n(rst_n), .rx(uart1_rx), .tx(uart1_tx),
-        .rx_data(rx_data), .rx_valid(rx_valid),
-        .tx_data(8'd0), .tx_start(1'b0), .tx_busy(tx_busy1)
+    UART_top #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_uart1 (
+        .clk(clk), .iRx_serial(iRx_serial), .o_Tx_Serial(o_Tx_Serial),
+        .app_rx_valid(uart1_app_rx_valid), .app_rx_data(uart1_app_rx_data),
+        .app_tx_dv(uart1_app_tx_dv),       .app_tx_byte(uart1_app_tx_byte),
+        .app_tx_busy(uart1_app_tx_busy),   .app_tx_done(uart1_app_tx_done)
     );
 
     // ---------------- UART2 (external) ------------------
-    wire [7:0] rx2_data;
-    wire       rx2_valid, tx_busy2;
+    wire [7:0] uart2_app_rx_data;
+    wire       uart2_app_rx_valid, uart2_app_tx_busy, uart2_app_tx_done;
 
-    uart_if #(
-        .CLK_FREQ_HZ(CLK_FREQ_HZ), .BAUD(BAUD)
-    ) u_uart2 (
-        .clk(clk), .rst_n(rst_n), .rx(uart2_rx), .tx(uart2_tx),
-        .rx_data(rx2_data), .rx_valid(rx2_valid),
-        .tx_data(8'd0), .tx_start(1'b0), .tx_busy(tx_busy2)
+    UART_top #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_uart2 (
+        .clk(clk), .iRx_serial(uart2_iRx_serial), .o_Tx_Serial(uart2_o_Tx_Serial),
+        .app_rx_valid(uart2_app_rx_valid), .app_rx_data(uart2_app_rx_data),
+        .app_tx_dv(1'b0), .app_tx_byte(8'd0),
+        .app_tx_busy(uart2_app_tx_busy),   .app_tx_done(uart2_app_tx_done)
     );
 
     // ---------------- Control registers -----------------
@@ -87,7 +110,7 @@ module emulator_top (
         .ANGLE_W(ANGLE_W), .DIST_W(DIST_W),
         .TWIDTH_W(TWIDTH_W), .RATE_W(RATE_W)
     ) u_ctrl_regs (
-        .clk(clk), .rst_n(rst_n), .rx_data(rx_data), .rx_valid(rx_valid),
+        .clk(clk), .rst_n(rst_n), .rx_data(uart1_app_rx_data), .rx_valid(uart1_app_rx_valid),
         .tgt_angle(tgt_angle), .tgt_dist(tgt_dist), .tgt_width(tgt_width),
         .tgt_rate(tgt_rate), .scen_start(scen_start)
     );
@@ -112,33 +135,45 @@ module emulator_top (
     // ---------------- Sensor channels -------------------
     wire [ANGLE_W-1:0] scan_angle, track_angle;
     wire               scan_hit, track_hit;
+	 wire scan_angle_valid, track_angle_valid;
 
     sensor_channel #(
-        .ANGLE_W(ANGLE_W), .DIST_W(DIST_W), .TWIDTH_W(TWIDTH_W)
+        .ANGLE_W(ANGLE_W), .DIST_W(DIST_W), .TWIDTH_W(TWIDTH_W), .CLK_FREQ_HZ(CLK_FREQ_HZ), .PWM_MIN_US(PWM_MIN_US), .PWM_MAX_US(PWM_MAX_US)
     ) u_scanner_ch (
         .clk(clk), .rst_n(rst_n),
         .pwm_in(scan_pwm), .trig_in(scan_trig), .echo_out(scan_echo),
         .tgt_angle(cur_angle), .tgt_dist(cur_dist), .tgt_width(cur_width),
-        .sensor_angle(scan_angle), .hit(scan_hit)
+        .sensor_angle(scan_angle), .angle_valid(scan_angle_valid), .hit(scan_hit)
     );
 
     sensor_channel #(
-        .ANGLE_W(ANGLE_W), .DIST_W(DIST_W), .TWIDTH_W(TWIDTH_W)
+        .ANGLE_W(ANGLE_W), .DIST_W(DIST_W), .TWIDTH_W(TWIDTH_W), .CLK_FREQ_HZ(CLK_FREQ_HZ), .PWM_MIN_US(PWM_MIN_US), .PWM_MAX_US(PWM_MAX_US)
     ) u_tracker_ch (
         .clk(clk), .rst_n(rst_n),
         .pwm_in(track_pwm), .trig_in(track_trig), .echo_out(track_echo),
         .tgt_angle(cur_angle), .tgt_dist(cur_dist), .tgt_width(cur_width),
-        .sensor_angle(track_angle), .hit(track_hit)
+        .sensor_angle(track_angle), .angle_valid(track_angle_valid), .hit(track_hit)
     );
 
+	 assign uart1_app_tx_dv   = scan_angle_valid & ~uart1_app_tx_busy;
+    assign uart1_app_tx_byte = scan_angle;
+	 
     // ---------------- LEDs control ----------------------
     // LED1 (LEDR[0]) is ON while button KEY[0] is pressed.
     // LED2 (LEDR[1]) starts / stops blinking on each press of button KEY[1].
     // KEY is active low, so it is inverted here: btn = 1 means pressed.
-    wire led1, led2;
-
+    
+	 wire led1, led2;
+	 wire uart1_tx_led, uart1_rx_led;
+    pulse_stretch #(.HOLD(LED_HOLD)) u_tx_act (.clk(clk), .in(uart1_app_tx_busy),  .out(uart1_tx_led));
+    pulse_stretch #(.HOLD(LED_HOLD)) u_rx_act (.clk(clk), .in(uart1_app_rx_valid), .out(uart1_rx_led));
+	 
+	 assign LEDR[2]   = uart1_tx_led;
+    assign LEDR[3]   = uart1_rx_led;
+    assign LEDR[9:4] = 6'b0;
+	 
     leds_ctrl #(
-        .HALF_PERIOD_CYCLES(CLK_FREQ_HZ)   // 1 s 
+        .HALF_PERIOD_CYCLES(CLK_FREQ_HZ)   // 1 s (open question: 1 s or 0.5 s)
     ) u_leds_ctrl (
         .clk(clk), .rst_n(rst_n),
         .btn1(~KEY[0]), .btn2(~KEY[1]),
@@ -147,7 +182,6 @@ module emulator_top (
 
     assign LEDR[0]   = led1;
     assign LEDR[1]   = led2;
-    assign LEDR[9:2] = 8'b0;        // reserved for status (target / lock)
 
     // ---------------- 7-segment: off (reserved for status)
     assign HEX0 = 8'hFF;
@@ -164,22 +198,7 @@ endmodule
 // EMPTY BLOCKS (stubs) - move each to its own file in rtl/ when implemented
 // =============================================================================
 
-module uart_if #(
-    parameter integer CLK_FREQ_HZ = 50_000_000,
-    parameter integer BAUD        = 115_200
-)(
-    input  wire       clk, rst_n,
-    input  wire       rx,
-    output wire       tx,
-    output wire [7:0] rx_data,
-    output wire       rx_valid,
-    input  wire [7:0] tx_data,
-    input  wire       tx_start,
-    output wire       tx_busy
-);
-    assign tx = 1'b1;  assign rx_data = 8'd0;
-    assign rx_valid = 1'b0;  assign tx_busy = 1'b0;
-endmodule
+
 
 module ctrl_regs #(
     parameter integer ANGLE_W = 8, DIST_W = 8, TWIDTH_W = 8, RATE_W = 8
@@ -216,7 +235,10 @@ module main_fsm #(
 endmodule
 
 module sensor_channel #(
-    parameter integer ANGLE_W = 8, DIST_W = 8, TWIDTH_W = 8
+    parameter integer ANGLE_W = 8, DIST_W = 8, TWIDTH_W = 8,
+	 parameter integer CLK_FREQ_HZ = 50_000_000,
+    parameter integer PWM_MIN_US  = 1000,
+    parameter integer PWM_MAX_US  = 2000
 )(
     input  wire                clk, rst_n,
     input  wire                pwm_in, trig_in,
@@ -225,11 +247,12 @@ module sensor_channel #(
     input  wire [DIST_W-1:0]   tgt_dist,
     input  wire [TWIDTH_W-1:0] tgt_width,
     output wire [ANGLE_W-1:0]  sensor_angle,
+	 output wire                angle_valid,
     output wire                hit
 );
-    wire angle_valid;
 
-    pwm2angle #(.ANGLE_W(ANGLE_W)) u_pwm2angle (
+    pwm2angle #(.ANGLE_W(ANGLE_W), .CLK_FREQ_HZ(CLK_FREQ_HZ),
+        .PULSE_MIN_US(PWM_MIN_US), .PULSE_MAX_US(PWM_MAX_US)) u_pwm2angle (
         .clk(clk), .rst_n(rst_n), .pwm_in(pwm_in),
         .angle(sensor_angle), .angle_valid(angle_valid)
     );
@@ -245,15 +268,6 @@ module sensor_channel #(
     );
 endmodule
 
-module pwm2angle #(
-    parameter integer ANGLE_W = 8
-)(
-    input  wire               clk, rst_n, pwm_in,
-    output wire [ANGLE_W-1:0] angle,
-    output wire               angle_valid
-);
-    assign angle = 0;  assign angle_valid = 1'b0;
-endmodule
 
 module compare #(
     parameter integer ANGLE_W = 8, TWIDTH_W = 8
