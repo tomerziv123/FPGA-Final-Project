@@ -2,16 +2,22 @@
 // emulator_top.v  -  TOP LEVEL
 // Project 3783 - Ultrasonic sensor RADAR stimulus hardware emulator
 // Board : DE10-Lite (MAX 10, 10M50DAF484C7G)
-// Ver   : 0.6   Date: 28.11.2026
+// Ver   : 0.7   Date: 03.12.2026
 //
 // Implemented : leds_ctrl, UART1 + UART2 (UART_top soft IP, rtl/uart/),
 //               pwm2angle (rtl/pwm2angle.v, inside sensor_channel),
-//               UART1 activity LEDs (pulse_stretch)
+//               UART1 activity LEDs (pulse_stretch),
+//               status_tx (rtl/status_tx.v): status messages to the host
 // Empty blocks: ctrl_regs, main_fsm, compare, echo_emulator
 //
-// Current test path (scanner channel only):
-//   scan_pwm -> pwm2angle -> scan_angle -> UART1 TX -> o_Tx_Serial -> host PC
-//   One byte (the angle, 0..180) is sent for every PWM pulse.
+// Current test path:
+//   scan_pwm / track_pwm -> pwm2angle -> status_tx -> UART1 TX -> host PC
+//   status_tx sends a 2-byte message [ID][angle] when an angle changes:
+//   0xFF = scanner angle, 0xFE = tracker angle.
+//
+// Changes from 0.6:
+//   - status_tx added between the sensor channels and UART1 TX
+//     (replaces the direct scan_angle -> UART1 connection).
 //
 // Changes from 0.5:
 //   - uart_if stub removed; UART1 / UART2 are UART_top instances.
@@ -155,8 +161,14 @@ module emulator_top #(
         .sensor_angle(track_angle), .angle_valid(track_angle_valid), .hit(track_hit)
     );
 
-	 assign uart1_app_tx_dv   = scan_angle_valid & ~uart1_app_tx_busy;
-    assign uart1_app_tx_byte = scan_angle;
+    // ---------------- Status messages to the host (UART1 TX) ---------
+    status_tx #(.ANGLE_W(ANGLE_W)) u_status_tx (
+        .clk(clk), .rst_n(rst_n),
+        .scan_angle(scan_angle),   .scan_angle_valid(scan_angle_valid),
+        .track_angle(track_angle), .track_angle_valid(track_angle_valid),
+        .tx_dv(uart1_app_tx_dv),   .tx_byte(uart1_app_tx_byte),
+        .tx_busy(uart1_app_tx_busy), .tx_done(uart1_app_tx_done)
+    );
 	 
     // ---------------- LEDs control ----------------------
     // LED1 (LEDR[0]) is ON while button KEY[0] is pressed.
