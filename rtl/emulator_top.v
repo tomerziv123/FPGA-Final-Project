@@ -2,18 +2,23 @@
 // emulator_top.v  -  TOP LEVEL
 // Project 3783 - Ultrasonic sensor RADAR stimulus hardware emulator
 // Board : DE10-Lite (MAX 10, 10M50DAF484C7G)
-// Ver   : 0.7   Date: 03.12.2026
+// Ver   : 0.8   Date: 16.12.2026
 //
 // Implemented : leds_ctrl, UART1 + UART2 (UART_top soft IP, rtl/uart/),
 //               pwm2angle (rtl/pwm2angle.v, inside sensor_channel),
 //               UART1 activity LEDs (pulse_stretch),
 //               status_tx (rtl/status_tx.v): status messages to the host
-// Empty blocks: ctrl_regs, main_fsm, compare, echo_emulator
+//               echo_emulator (rtl/echo_emulator.v, inside sensor_channel)
+// Empty blocks: ctrl_regs, main_fsm, compare
 //
 // Current test path:
 //   scan_pwm / track_pwm -> pwm2angle -> status_tx -> UART1 TX -> host PC
 //   status_tx sends a 2-byte message [ID][angle] when an angle changes:
 //   0xFF = scanner angle, 0xFE = tracker angle.
+//
+// Changes from 0.7:
+//   - echo_emulator stub removed: the block is now rtl/echo_emulator.v (v0.1).
+//     Ports unchanged, so sensor_channel is not changed.
 //
 // Changes from 0.6:
 //   - status_tx added between the sensor channels and UART1 TX
@@ -290,14 +295,4 @@ module compare #(
     output wire                hit
 );
     assign hit = 1'b0;
-endmodule
-
-module echo_emulator #(
-    parameter integer DIST_W = 8
-)(
-    input  wire              clk, rst_n, trig_in, hit,
-    input  wire [DIST_W-1:0] tgt_dist,
-    output wire              echo_out
-);
-    assign echo_out = 1'b0;
 endmodule
