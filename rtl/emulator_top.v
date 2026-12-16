@@ -2,19 +2,33 @@
 // emulator_top.v  -  TOP LEVEL
 // Project 3783 - Ultrasonic sensor RADAR stimulus hardware emulator
 // Board : DE10-Lite (MAX 10, 10M50DAF484C7G)
-// Ver   : 0.8   Date: 16.12.2026
+// Ver   : 0.9   Date: 16.12.2026
 //
 // Implemented : leds_ctrl, UART1 + UART2 (UART_top soft IP, rtl/uart/),
 //               pwm2angle (rtl/pwm2angle.v, inside sensor_channel),
 //               UART1 activity LEDs (pulse_stretch),
 //               status_tx (rtl/status_tx.v): status messages to the host
 //               echo_emulator (rtl/echo_emulator.v, inside sensor_channel)
+//               UART1 loopback test (temporary, DEBUG_UART = 1):
+//               uart_test_tx (rtl/uart_test_tx.v) -> UART2 TX -> UART1 RX,
+//               UART1 TX -> UART2 RX
 // Empty blocks: ctrl_regs, main_fsm, compare
 //
 // Current test path:
 //   scan_pwm / track_pwm -> pwm2angle -> status_tx -> UART1 TX -> host PC
 //   status_tx sends a 2-byte message [ID][angle] when an angle changes:
 //   0xFF = scanner angle, 0xFE = tracker angle.
+//
+// Changes from 0.8:
+//   - UART1 loopback test (Yigal's idea, TEMPORARY - remove when the host PC
+//     talks to the board directly). UART2 is used as a "fake PC":
+//       DEBUG_UART = 1 : UART1 RX <- UART2 TX (iRx_serial pin is ignored)
+//       DEBUG_UART = 0 : UART1 RX <- iRx_serial pin (as before, default)
+//     UART2 RX always listens to UART1 TX (o_Tx_Serial).
+//   - uart_test_tx: SW[7:0] = byte, every flip of SW[8] sends it on UART2 TX.
+//   - New parameters: DEBUG_UART (default 0), SW_DEBOUNCE (small in simulation).
+//   - Tested by tb/uart_loopback_tb.v. tb/emulator_top_tb.v is not changed
+//     (it uses the default DEBUG_UART = 0).
 //
 // Changes from 0.7:
 //   - echo_emulator stub removed: the block is now rtl/echo_emulator.v (v0.1).
@@ -35,11 +49,14 @@
 // Pins:
 //   iRx_serial  PIN_V10  JP1 pin 1        o_Tx_Serial  PIN_W10  JP1 pin 2
 //   scan_pwm    TBD (assign before programming the board)
-//   Other radar board signals (track_pwm, Trigger, Echo) and UART2: tied off,
+//   Other radar board signals (track_pwm, Trigger, Echo): tied off,
 //   pins TBD until the interface with group 1 is defined.
+//   UART2: internal only for now (loopback test), no pins.
 // -----------------------------------------------------------------------------
 module emulator_top #(
-	 parameter integer LED_HOLD = 5_000_000
+	 parameter integer LED_HOLD    = 5_000_000,
+    parameter integer DEBUG_UART  = 0,           // 1 = UART1 loopback test (temporary)
+    parameter integer SW_DEBOUNCE = 500_000      // SW[8] debounce, 10 ms
 )(
     input  wire       MAX10_CLK1_50,   // 50 MHz board clock
     input  wire [1:0] KEY,             // push buttons, active low (pressed = 0)
@@ -79,7 +96,7 @@ module emulator_top #(
     wire rst_n = rst_sync[1];
 
     // ---------------- external signals (TBD pins) -------
-    wire uart2_iRx_serial   = 1'b1;   // TODO
+    wire uart2_iRx_serial   = o_Tx_Serial;   // loopback test: UART2 listens to UART1 TX
     wire scan_trig  			 = 1'b0;   // TODO: from radar board
     wire track_pwm  			 = 1'b0;   // TODO: from radar board
     wire track_trig 			 = 1'b0;   // TODO: from radar board
@@ -92,21 +109,36 @@ module emulator_top #(
     wire [7:0] uart1_app_tx_byte;
     wire       uart1_app_tx_busy, uart1_app_tx_done;
 
+    // loopback test: UART1 RX comes from UART2 TX instead of the PC pin
+    wire uart1_rx_in = (DEBUG_UART != 0) ? uart2_o_Tx_Serial : iRx_serial;
+
     UART_top #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_uart1 (
-        .clk(clk), .iRx_serial(iRx_serial), .o_Tx_Serial(o_Tx_Serial),
+        .clk(clk), .iRx_serial(uart1_rx_in), .o_Tx_Serial(o_Tx_Serial),
         .app_rx_valid(uart1_app_rx_valid), .app_rx_data(uart1_app_rx_data),
         .app_tx_dv(uart1_app_tx_dv),       .app_tx_byte(uart1_app_tx_byte),
         .app_tx_busy(uart1_app_tx_busy),   .app_tx_done(uart1_app_tx_done)
     );
 
-    // ---------------- UART2 (external) ------------------
+    // ---------------- UART2 ------------------------------
+    // Now: "fake PC" for the UART1 loopback test (TEMPORARY).
+    // Later (TBD with Yigal): debug link to group 1, or removed.
     wire [7:0] uart2_app_rx_data;
     wire       uart2_app_rx_valid, uart2_app_tx_busy, uart2_app_tx_done;
+    wire       uart2_app_tx_dv;
+    wire [7:0] uart2_app_tx_byte;
+
+    // SW[7:0] = byte to send, every flip of SW[8] sends it on UART2 TX
+    uart_test_tx #(.DEBOUNCE_CLK(SW_DEBOUNCE)) u_uart_test_tx (
+        .clk(clk), .rst_n(rst_n),
+        .sw_byte(SW[7:0]), .sw_send(SW[8]),
+        .tx_dv(uart2_app_tx_dv),     .tx_byte(uart2_app_tx_byte),
+        .tx_busy(uart2_app_tx_busy), .tx_done(uart2_app_tx_done)
+    );
 
     UART_top #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_uart2 (
         .clk(clk), .iRx_serial(uart2_iRx_serial), .o_Tx_Serial(uart2_o_Tx_Serial),
         .app_rx_valid(uart2_app_rx_valid), .app_rx_data(uart2_app_rx_data),
-        .app_tx_dv(1'b0), .app_tx_byte(8'd0),
+        .app_tx_dv(uart2_app_tx_dv), .app_tx_byte(uart2_app_tx_byte),
         .app_tx_busy(uart2_app_tx_busy),   .app_tx_done(uart2_app_tx_done)
     );
 
